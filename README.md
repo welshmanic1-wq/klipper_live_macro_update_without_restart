@@ -1,4 +1,4 @@
-# Klipper / Kalico Live Macros & Config Hot-Patcher
+# Klipper / Kalico Live Macros & Config Hot-Patcher    ((((****USE AT OWN RISK****)))) 
 
 Watches your config/ directory every 2 seconds and hot-patches changes in memory with zero restart whenever you click Save (not Save & Restart) in Mainsail or Fluidd.
 Works on both mainline Klipper and Kalico, on any printer (Creality K1/K1 Max SimpleAF and standard Pi/Debian).
