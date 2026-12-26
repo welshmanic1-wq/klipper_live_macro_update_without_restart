@@ -1,7 +1,3 @@
-# klipper_live_macro_update_without_restart
-this live updates changes to macros, without the need for restarting klipper, making config changes/experimentation with new variables quicker, without the need for a klipper restart 
-
-
 # Klipper / Kalico Live Macros & Config Hot-Patcher
 
 Watches your config/ directory every 2 seconds and hot-patches changes in memory with zero restart whenever you click Save (not Save & Restart) in Mainsail or Fluidd.

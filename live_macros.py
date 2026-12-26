@@ -1,0 +1,276 @@
+import os
+import ast
+import configparser
+
+class DummyCfg:
+    def __init__(self, section_name, options, printer):
+        self._name = section_name
+        self._opts = dict(options)
+        self._printer = printer
+
+    def get_name(self):
+        return self._name
+
+    def get_printer(self):
+        return self._printer
+
+    def get_prefix_options(self, prefix):
+        return [k for k in self._opts if k.startswith(prefix)]
+
+    def get(self, option, default=None):
+        return self._opts.get(option, default)
+
+    def getint(self, option, default=None, minval=None, maxval=None):
+        val = self._opts.get(option)
+        return default if val is None else int(val)
+
+    def getfloat(self, option, default=None, minval=None, maxval=None, above=None, below=None):
+        val = self._opts.get(option)
+        return default if val is None else float(val)
+
+    def getboolean(self, option, default=None):
+        val = self._opts.get(option)
+        if val is None:
+            return default
+        return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    def getscript(self, option, default=None):
+        val = self._opts.get(option, default)
+        if isinstance(val, tuple) and len(val) == 2:
+            return val
+        return ('gcode', val)
+
+class LiveMacros:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object('gcode')
+        self.gcode_macro = self.printer.load_object(config, 'gcode_macro')
+        self.watch_dir = config.get('directory', '/usr/data/printer_data/config')
+        self.interval = config.getfloat('poll_interval', 2.0, minval=0.5)
+        self._skip_dirs = {'config_backup', '.git', '__pycache__'}
+        self._mtimes = {}
+        self._timer = None
+
+        self.gcode.register_command(
+            'RELOAD_MACROS',
+            self.cmd_RELOAD_MACROS,
+            desc='Hot-patch macros and live-tunable config sections without restarting'
+        )
+        self.printer.register_event_handler('klippy:ready', self._handle_ready)
+
+    def _handle_ready(self):
+        self._mtimes = self._scan_mtimes()
+        self._timer = self.reactor.register_timer(
+            self._poll_event, self.reactor.monotonic() + self.interval
+        )
+
+    def _scan_mtimes(self):
+        mtimes = {}
+        for root, dirs, files in os.walk(self.watch_dir):
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith('.') and not d.startswith('config_backup') and d not in self._skip_dirs
+            ]
+            for fname in files:
+                if fname.endswith('.cfg'):
+                    fpath = os.path.join(root, fname)
+                    try:
+                        mtimes[fpath] = os.path.getmtime(fpath)
+                    except OSError:
+                        pass
+        return mtimes
+
+    def _poll_event(self, eventtime):
+        current = self._scan_mtimes()
+        changed = [p for p, mt in current.items() if self._mtimes.get(p) != mt]
+        self._mtimes = current
+
+        if changed:
+            msg = self._reload_files(changed)
+            if msg:
+                self.gcode.respond_info("[live_macros] " + msg)
+
+        return eventtime + self.interval
+
+    def _patch_bed_mesh(self, parser, section):
+        bm = self.printer.objects.get('bed_mesh')
+        bmc = getattr(bm, 'bmc', None) if bm else None
+        if bmc is None:
+            return []
+        patched = []
+        for opt in ('horizontal_move_z', 'speed'):
+            if parser.has_option(section, opt):
+                val = float(parser.get(section, opt))
+                setattr(bmc, opt, val)
+                if hasattr(bmc, 'probe_helper') and hasattr(bmc.probe_helper, opt):
+                    setattr(bmc.probe_helper, opt, val)
+                patched.append(f"{opt}={val}")
+        for opt in ('fade_start', 'fade_end', 'fade_target'):
+            if parser.has_option(section, opt) and hasattr(bm, opt):
+                val = float(parser.get(section, opt))
+                setattr(bm, opt, val)
+                patched.append(f"{opt}={val}")
+        return patched
+
+    def _patch_printer(self, parser, section):
+        th = self.printer.objects.get('toolhead')
+        if th is None:
+            return []
+        patched = []
+        vel = parser.get(section, 'max_velocity', fallback=None)
+        acc = parser.get(section, 'max_accel', fallback=None)
+        scv = parser.get(section, 'square_corner_velocity', fallback=None)
+        parts = []
+        if vel is not None:
+            parts.append(f"VELOCITY={float(vel)}")
+            patched.append(f"max_velocity={vel}")
+        if acc is not None:
+            parts.append(f"ACCEL={float(acc)}")
+            patched.append(f"max_accel={acc}")
+        if scv is not None:
+            parts.append(f"SQUARE_CORNER_VELOCITY={float(scv)}")
+            patched.append(f"scv={scv}")
+        if parts:
+            self.gcode.run_script_from_command("SET_VELOCITY_LIMIT " + " ".join(parts))
+        return patched
+
+    def _patch_input_shaper(self, parser, section):
+        if 'input_shaper' not in self.printer.objects:
+            return []
+        parts = []
+        patched = []
+        for opt, arg in (
+            ('shaper_freq_x', 'SHAPER_FREQ_X'),
+            ('shaper_freq_y', 'SHAPER_FREQ_Y'),
+            ('shaper_type_x', 'SHAPER_TYPE_X'),
+            ('shaper_type_y', 'SHAPER_TYPE_Y'),
+            ('damping_ratio_x', 'DAMPING_RATIO_X'),
+            ('damping_ratio_y', 'DAMPING_RATIO_Y'),
+        ):
+            if parser.has_option(section, opt):
+                val = parser.get(section, opt).strip()
+                parts.append(f"{arg}={val}")
+                patched.append(f"{opt}={val}")
+        if parts:
+            self.gcode.run_script_from_command("SET_INPUT_SHAPER " + " ".join(parts))
+        return patched
+
+    def _patch_generic_object(self, parser, section):
+        obj = self.printer.objects.get(section)
+        if obj is None:
+            return []
+        patched = []
+        for opt, val in parser.items(section):
+            if hasattr(obj, opt):
+                cur = getattr(obj, opt)
+                if isinstance(cur, bool):
+                    new_val = val.strip().lower() in ('1', 'true', 'yes', 'on')
+                elif isinstance(cur, int):
+                    try:
+                        new_val = int(val)
+                    except ValueError:
+                        continue
+                elif isinstance(cur, float):
+                    try:
+                        new_val = float(val)
+                    except ValueError:
+                        continue
+                else:
+                    continue
+                if cur != new_val:
+                    setattr(obj, opt, new_val)
+                    patched.append(f"{opt}={new_val}")
+        return patched
+
+    def _reload_files(self, file_paths):
+        reloaded = []
+        created = []
+        errors = []
+
+        for fpath in sorted(file_paths):
+            fname = os.path.relpath(fpath, self.watch_dir)
+            parser = configparser.RawConfigParser(interpolation=None)
+            try:
+                parser.read(fpath)
+            except Exception as e:
+                errors.append(f"{fname}: {e}")
+                continue
+
+            for section in parser.sections():
+                try:
+                    if section == 'bed_mesh':
+                        p = self._patch_bed_mesh(parser, section)
+                        if p:
+                            reloaded.append("bed_mesh(" + ", ".join(p) + ")")
+                        continue
+                    if section == 'printer':
+                        p = self._patch_printer(parser, section)
+                        if p:
+                            reloaded.append("printer(" + ", ".join(p) + ")")
+                        continue
+                    if section == 'input_shaper':
+                        p = self._patch_input_shaper(parser, section)
+                        if p:
+                            reloaded.append("input_shaper(" + ", ".join(p) + ")")
+                        continue
+                    if not section.startswith('gcode_macro '):
+                        p = self._patch_generic_object(parser, section)
+                        if p:
+                            reloaded.append(f"{section}(" + ", ".join(p) + ")")
+                        continue
+
+                    macro_name = section[len('gcode_macro '):].strip()
+                    obj_name = f"gcode_macro {macro_name}"
+                    opts = dict(parser.items(section))
+                    existing = self.printer.objects.get(obj_name)
+
+                    if existing is None:
+                        from extras.gcode_macro import GCodeMacro
+                        dummy = DummyCfg(obj_name, opts, self.printer)
+                        new_macro = GCodeMacro(dummy)
+                        self.printer.objects[obj_name] = new_macro
+                        created.append(macro_name)
+                        continue
+
+                    changed_this = False
+                    if 'gcode' in opts and hasattr(existing, 'template'):
+                        dummy = DummyCfg(obj_name, opts, self.printer)
+                        existing.template = self.gcode_macro.load_template(dummy, 'gcode')
+                        changed_this = True
+
+                    if hasattr(existing, 'variables'):
+                        for opt, val in opts.items():
+                            if opt.startswith('variable_'):
+                                var_name = opt[len('variable_'):]
+                                try:
+                                    existing.variables[var_name] = ast.literal_eval(val)
+                                except Exception:
+                                    existing.variables[var_name] = val
+                                changed_this = True
+
+                    if changed_this:
+                        reloaded.append(macro_name)
+                except Exception as e:
+                    errors.append(f"{section}: {e}")
+
+        parts = []
+        if reloaded:
+            parts.append("Hot-reloaded: " + ", ".join(reloaded))
+        if created:
+            parts.append("New macro (live, no restart): " + ", ".join(created))
+        if errors:
+            parts.append("Errors: " + " | ".join(errors))
+        return "\n".join(parts)
+
+    def cmd_RELOAD_MACROS(self, gcmd):
+        files = sorted(self._scan_mtimes().keys())
+        self._mtimes = self._scan_mtimes()
+        if not files:
+            gcmd.respond_info("No .cfg files found in " + self.watch_dir)
+            return
+        msg = self._reload_files(files)
+        gcmd.respond_info(msg if msg else "Nothing to reload.")
+
+def load_config(config):
+    return LiveMacros(config)
