@@ -22,7 +22,7 @@ Optional companion scripts and macros for config safety and live tuning:
 - `LIVE_TMC_SET` — Adjusts TMC2209 `CURRENT` or `SGTHRS` on the fly with zero restart (e.g. `LIVE_TMC_SET STEPPER=stepper_x CURRENT=1.2 SGTHRS=95`).
 - `ADAPTIVE_START` — Filament-aware pre-heat, heat-soak, and auxiliary fan setup (e.g. `ADAPTIVE_START MATERIAL=PC-ABS BED=105 EXTRUDER=270`).
 
-### Install K1 Power Suite (K1 / SimpleAF)
+## Install K1 Power Suite (K1 / SimpleAF)
 
 ```bash
 mkdir -p /usr/data/printer_data/config/k1_suite/snapshots
@@ -31,3 +31,36 @@ chmod +x /usr/data/printer_data/config/k1_suite/k1_suite.py
 cp k1_power_suite.cfg /usr/data/printer_data/config/k1_power_suite.cfg
 grep -q "k1_power_suite.cfg" /usr/data/printer_data/config/printer.cfg || sed -i '1i [include k1_power_suite.cfg]' /usr/data/printer_data/config/printer.cfg
 /etc/init.d/S55klipper_service restart
+```
+
+## Quick Install
+
+```bash
+tar -xzf live_macros_share.tar.gz
+cd live_macros_release
+chmod +x install.sh uninstall.sh
+./install.sh
+```
+
+## Manual Install (K1 / SimpleAF)
+
+```bash
+cp live_macros.py /usr/data/klipper/klippy/extras/live_macros.py
+printf "\n[live_macros]\ndirectory: /usr/data/printer_data/config\npoll_interval: 2.0\n" >> /usr/data/printer_data/config/printer.cfg
+/etc/init.d/S55klipper_service restart
+```
+
+## Manual Install (Raspberry Pi / Debian)
+
+```bash
+cp live_macros.py ~/klipper/klippy/extras/live_macros.py
+printf "\n[live_macros]\ndirectory: %s/printer_data/config\npoll_interval: 2.0\n" "$HOME" >> ~/printer_data/config/printer.cfg
+sudo systemctl restart klipper
+```
+
+## Uninstall
+
+```bash
+cd live_macros_release
+./uninstall.sh
+```
