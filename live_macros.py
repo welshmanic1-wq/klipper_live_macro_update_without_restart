@@ -40,6 +40,101 @@ class DummyCfg:
             return val
         return ('gcode', val)
 
+
+def _hot_reload_full_printer_cfg(printer, cp, reloaded):
+    gcode = printer.lookup_object('gcode', None)
+    toolhead = printer.lookup_object('toolhead', None)
+    kin = toolhead.get_kinematics() if toolhead else None
+    rails = {r.get_name(): r for r in getattr(kin, 'rails', [])} if kin else {}
+
+    for sec in cp.sections():
+        try:
+            # [stepper_x], [stepper_y], [stepper_z], etc.
+            if sec.startswith('stepper_') and sec in rails:
+                rail = rails[sec]
+                changed = []
+                for opt in ('homing_speed', 'homing_retract_dist', 'position_min', 'position_max', 'position_endstop'):
+                    if cp.has_option(sec, opt) and hasattr(rail, opt):
+                        val = cp.getfloat(sec, opt)
+                        if getattr(rail, opt) != val:
+                            setattr(rail, opt, val)
+                            changed.append(f"{opt}={val}")
+                if changed:
+                    reloaded.append(f"{sec}({', '.join(changed)})")
+
+            # [tmc2209 ...]
+            elif sec.startswith('tmc2209 '):
+                st_name = sec.split(None, 1)[1].strip()
+                tmc_obj = printer.lookup_object(sec, None)
+                if tmc_obj is None:
+                    continue
+                changed = []
+                if cp.has_option(sec, 'run_current') and gcode:
+                    rc = cp.getfloat(sec, 'run_current')
+                    hc_opt = f" HOLDCURRENT={cp.getfloat(sec, 'hold_current')}" if cp.has_option(sec, 'hold_current') else ""
+                    gcode.run_script_from_command(f"SET_TMC_CURRENT STEPPER={st_name} CURRENT={rc}{hc_opt}")
+                    changed.append(f"run={rc}")
+                if cp.has_option(sec, 'home_current') and hasattr(tmc_obj, 'home_current'):
+                    hc = cp.getfloat(sec, 'home_current')
+                    if tmc_obj.home_current != hc:
+                        tmc_obj.home_current = hc
+                        changed.append(f"home={hc}")
+                if cp.has_option(sec, 'driver_SGTHRS') and gcode:
+                    sg = cp.getint(sec, 'driver_SGTHRS')
+                    gcode.run_script_from_command(f"SET_TMC_FIELD STEPPER={st_name} FIELD=sgthrs VALUE={sg}")
+                    changed.append(f"sgthrs={sg}")
+                if changed:
+                    reloaded.append(f"tmc:{st_name}({', '.join(changed)})")
+
+            # [autotune_tmc ...]
+            elif sec.startswith('autotune_tmc '):
+                st_name = sec.split(None, 1)[1].strip()
+                at_obj = printer.lookup_object(sec, None)
+                if at_obj is not None and cp.has_option(sec, 'sg4_thrs') and gcode:
+                    sg4 = cp.getint(sec, 'sg4_thrs')
+                    if hasattr(at_obj, 'sg4_thrs'):
+                        at_obj.sg4_thrs = sg4
+                    gcode.run_script_from_command(f"SET_TMC_FIELD STEPPER={st_name} FIELD=sgthrs VALUE={sg4}")
+                    reloaded.append(f"autotune:{st_name}(sg4_thrs={sg4})")
+
+            # [firmware_retraction]
+            elif sec == 'firmware_retraction' and gcode:
+                args = []
+                for opt, param in (
+                    ('retract_length', 'RETRACT_LENGTH'),
+                    ('retract_speed', 'RETRACT_SPEED'),
+                    ('unretract_extra_length', 'UNRETRACT_EXTRA_LENGTH'),
+                    ('unretract_speed', 'UNRETRACT_SPEED'),
+                ):
+                    if cp.has_option(sec, opt):
+                        args.append(f"{param}={cp.getfloat(sec, opt)}")
+                if args:
+                    gcode.run_script_from_command("SET_RETRACTION " + " ".join(args))
+                    reloaded.append("firmware_retraction")
+
+            # [extruder] live pressure advance
+            elif sec == 'extruder' and gcode:
+                args = []
+                if cp.has_option(sec, 'pressure_advance'):
+                    args.append(f"ADVANCE={cp.getfloat(sec, 'pressure_advance')}")
+                if cp.has_option(sec, 'pressure_advance_smooth_time'):
+                    args.append(f"SMOOTH_TIME={cp.getfloat(sec, 'pressure_advance_smooth_time')}")
+                if args:
+                    gcode.run_script_from_command("SET_PRESSURE_ADVANCE " + " ".join(args))
+                    reloaded.append("extruder(pa)")
+
+            # [homing_override] gcode template
+            elif sec == 'homing_override' and cp.has_option(sec, 'gcode'):
+                ho = printer.lookup_object('homing_override', None)
+                gm = printer.lookup_object('gcode_macro', None)
+                if ho is not None and gm is not None and hasattr(ho, 'template'):
+                    raw = cp.get(sec, 'gcode', raw=True)
+                    ho.template = gm.load_template(raw)
+                    reloaded.append("homing_override")
+        except Exception:
+            pass
+
+
 class LiveMacros:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -299,6 +394,14 @@ class LiveMacros:
                         reloaded.append(macro_name)
                 except Exception as e:
                     errors.append(f"{section}: {e}")
+
+        try:
+            import configparser as _cp_mod
+            _full_cp = _cp_mod.ConfigParser(interpolation=None, inline_comment_prefixes=('#', ';'))
+            _full_cp.read('/usr/data/printer_data/config/printer.cfg')
+            _hot_reload_full_printer_cfg(self.printer, _full_cp, reloaded)
+        except Exception as e:
+            errors.append(f"full_cfg: {e}")
 
         parts = []
         if reloaded:

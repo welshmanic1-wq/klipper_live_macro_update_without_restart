@@ -35,7 +35,7 @@ class PlrState:
             if not (ps and vsd and gm and pheaters):
                 return
             st = ps.get_status(self.reactor.monotonic())
-            if st.get('state') != 'printing' or st.get('filename', '') == 'plr_resume.gcode':
+            if st.get('state') != 'printing':
                 return
             pos = gm.get_status(self.reactor.monotonic())['gcode_position']
             z = round(float(pos[2]), 3)
@@ -89,6 +89,22 @@ class PlrState:
             "PLR READY: %s | Z=%.3f | pos=%d | bed=%.0fC | noz=%.0fC"
             % (d['filename'], d['z'], d['file_position'], d['bed_temp'], d['extruder_temp'])
         )
+
+    def get_status(self, eventtime):
+        if not os.path.exists(STATE_FILE):
+            return {"has_state": False, "filename": "", "z": 0.0, "bed_temp": 0.0, "extruder_temp": 0.0}
+        try:
+            with open(STATE_FILE) as f:
+                d = json.load(f)
+            return {
+                "has_state": True,
+                "filename": d.get("filename", ""),
+                "z": round(float(d.get("z", 0.0)), 3),
+                "bed_temp": round(float(d.get("bed_temp", 0.0)), 1),
+                "extruder_temp": round(float(d.get("extruder_temp", 0.0)), 1),
+            }
+        except Exception:
+            return {"has_state": False, "filename": "", "z": 0.0, "bed_temp": 0.0, "extruder_temp": 0.0}
 
 def load_config(config):
     return PlrState(config)

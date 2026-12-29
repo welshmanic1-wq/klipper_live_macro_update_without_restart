@@ -1,10 +1,11 @@
-﻿#!/usr/bin/env python3
-import os, sys, shutil, time, difflib
+#!/usr/bin/env python3
+import os, sys, shutil, time, difflib, re
 
 CFG_DIR = "/usr/data/printer_data/config"
 SNAP_DIR = os.path.join(CFG_DIR, "k1_suite", "snapshots")
 MAIN_CFG = os.path.join(CFG_DIR, "printer.cfg")
 
+# Keys that strictly require a Klipper/firmware restart
 RESTART_KEYS = (
     "pin", "step_pin", "dir_pin", "enable_pin", "uart_pin", "cs_pin",
     "rotation_distance", "microsteps", "full_steps_per_rotation",
