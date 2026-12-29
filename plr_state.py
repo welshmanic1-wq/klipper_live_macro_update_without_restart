@@ -8,7 +8,7 @@ class PlrState:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object('gcode')
-        self.interval = config.getfloat('save_interval', 3.0, minval=1.0)
+        self.interval = config.getfloat('save_interval', 0.25, minval=0.1)
         self.last_z = -1.0
         self.timer = None
 
@@ -39,9 +39,11 @@ class PlrState:
                 return
             pos = gm.get_status(self.reactor.monotonic())['gcode_position']
             z = round(float(pos[2]), 3)
-            # Only write to disk on Z change or forced call to avoid flash wear
-            if not force and abs(z - self.last_z) < 0.01:
+            # Track file_position continuously (skip only if byte offset hasn't moved)
+            cur_pos = int(vsd.file_position)
+            if not force and cur_pos == getattr(self, 'last_file_pos', -1):
                 return
+            self.last_file_pos = cur_pos
             self.last_z = z
             ext = pheaters.lookup_heater('extruder').get_status(self.reactor.monotonic())
             bed = pheaters.lookup_heater('heater_bed').get_status(self.reactor.monotonic())
